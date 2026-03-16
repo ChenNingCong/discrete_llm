@@ -139,75 +139,90 @@ def generation_eval(
     log=None,
 ) -> tuple[dict, wandb.Table]:
     """
-    One-step recovery evaluation on the a^n b^m c^n d^m language.
+    Multi-step generation evaluation on the a^n b^m c^n d^m language.
 
-    For each sampled val item:
-      1. Extract the unpadded corrupted sequence.
-      2. Run generate_step to insert one token (recovering original length).
-      3. Check dyck-2 validity and exact match against the original.
+    For each sample we draw a target (n, m) from the val dataset, then grow
+    a sequence from scratch (starting empty) by iteratively inserting tokens
+    until it reaches the target length 2n+2m.  We then check whether the
+    result is a valid a^n b^m c^n d^m string.
+
+    This is intentionally different from the one-step recovery used during
+    training.  One-step recovery makes exact_acc == dyck2_acc trivially (the
+    block structure is so rigid that valid ↔ exact), so it cannot distinguish
+    the two metrics.  Multi-step generation from scratch has no single ground-
+    truth sequence, making dyck2_acc the meaningful standalone signal.
 
     Returns:
-        metrics : scalar metrics dict  (gen/dyck2_acc, gen/exact_acc)
-        table   : wandb.Table with per-example rows (all n_eval samples)
+        metrics : {'gen/dyck2_acc': float}
+        table   : wandb.Table with one row per generated example
     """
+    from data import A_TOKEN, generate_sequence
+
     model.eval()
     n_eval = min(n_eval, len(val_dataset))
     indices = torch.randperm(len(val_dataset))[:n_eval].tolist()
 
     table = wandb.Table(columns=[
-        'epoch', 'corrupted', 'generated', 'clean_ref', 'dyck2_valid', 'exact_match',
+        'epoch', 'target_n', 'target_m', 'target_len',
+        'generated', 'dyck2_valid',
     ])
 
-    n_valid = n_exact = 0
-    shown = 0
+    n_valid = 0
+    shown   = 0
 
     for i in indices:
-        item        = val_dataset[i]
-        L           = item['seq_len'].item()
+        item = val_dataset[i]
+        # Recover the target (n, m) from the clean sequence stored implicitly
+        # via target_slot / target_token: reconstruct the clean sequence and
+        # count blocks.
+        L           = item['seq_len'].item()          # corrupted length
         x_corrupted = item['x'][:L]
         tgt_slot    = item['target_slot'].item()
         tgt_token   = item['target_token'].item()
-
         x_clean = torch.cat([
             x_corrupted[:tgt_slot],
             torch.tensor([tgt_token], dtype=torch.long),
             x_corrupted[tgt_slot:],
         ])
+        target_len = len(x_clean)                     # = L + 1
 
-        x_gen, _, _ = generate_step(model, x_corrupted, device)
+        # Grow from an empty sequence to target_len via repeated insertion.
+        x = torch.tensor([], dtype=torch.long)
+        for _ in range(target_len):
+            x, _, _ = generate_step(model, x, device)
 
-        is_valid = is_valid_dyck2(x_gen.tolist())
-        is_exact = x_gen.tolist() == x_clean.tolist()
+        is_valid = is_valid_dyck2(x.tolist())
         n_valid += is_valid
-        n_exact += is_exact
 
-        corrupt_str = ' '.join(TOKEN_NAMES[t.item()] for t in x_corrupted)
-        gen_str     = ' '.join(TOKEN_NAMES[t.item()] for t in x_gen)
-        clean_str   = ' '.join(TOKEN_NAMES[t.item()] for t in x_clean)
+        # Count blocks to report n, m for the generated sequence
+        toks = x.tolist()
+        gen_n = toks.count(A_TOKEN)
+        gen_m = toks.count(2)  # B_TOKEN = 2
+        gen_str = ' '.join(TOKEN_NAMES.get(t, str(t)) for t in toks)
 
-        table.add_data(epoch, corrupt_str, gen_str, clean_str, is_valid, is_exact)
+        # Target n, m from clean reference
+        clean = x_clean.tolist()
+        tgt_n = clean.count(A_TOKEN)
+        tgt_m = clean.count(2)
+
+        table.add_data(epoch, tgt_n, tgt_m, target_len, gen_str, is_valid)
 
         if shown < n_show and log is not None:
             shown += 1
-            tag = ('✓ valid+exact' if is_exact else
-                   '~ valid'       if is_valid else
-                   '✗ invalid')
+            tag = '✓ valid' if is_valid else '✗ invalid'
             log.info(
                 f'\n'
-                f'  corrupted : [{corrupt_str}]\n'
-                f'  generated : [{gen_str}]  {tag}\n'
-                f'  clean ref : [{clean_str}]'
+                f'  target     : a^{tgt_n} b^{tgt_m} c^{tgt_n} d^{tgt_m} '
+                f'(len={target_len})\n'
+                f'  generated  : [{gen_str}]  {tag}'
             )
 
-    metrics = {
-        'gen/dyck2_acc': n_valid / n_eval,
-        'gen/exact_acc': n_exact / n_eval,
-    }
+    metrics = {'gen/dyck2_acc': n_valid / n_eval}
 
     if log is not None:
         log.info(
-            f'Generation eval ({n_eval} samples) — '
-            f'dyck2_acc: {n_valid/n_eval:.3f}  exact_acc: {n_exact/n_eval:.3f}'
+            f'Generation eval ({n_eval} samples, grown from empty) — '
+            f'dyck2_acc: {n_valid/n_eval:.3f}'
         )
 
     return metrics, table
