@@ -370,6 +370,17 @@ def main():
     best_val_loss = float('inf')
 
     # -------------------------------------------------------------------------
+    # Epoch-0 baseline eval (before any training)
+    # -------------------------------------------------------------------------
+    if args.sample_every > 0:
+        gen_metrics, gen_table = generation_eval(
+            model, val_dataset, device,
+            epoch=0, n_eval=args.n_gen_eval, n_show=args.n_show, log=log,
+        )
+        log_payload = {**gen_metrics, 'gen/examples': gen_table, 'epoch': 0}
+        wandb.log(log_payload, step=0)
+
+    # -------------------------------------------------------------------------
     # Training loop
     # -------------------------------------------------------------------------
     for epoch in range(args.num_epochs):
