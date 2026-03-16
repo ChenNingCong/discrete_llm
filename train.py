@@ -157,7 +157,7 @@ def generation_eval(
     """
     import math
     from collections import Counter
-    from data import A_TOKEN, B_TOKEN
+    from data import A_TOKEN, B_TOKEN, STOP_TOKEN
 
     model.eval()
     n_eval = min(n_eval, len(val_dataset))
@@ -179,10 +179,16 @@ def generation_eval(
         tgt_n      = x_original.count(A_TOKEN)
         tgt_m      = x_original.count(B_TOKEN)
 
-        # Grow from an empty sequence to N tokens via repeated insertion.
+        # Grow from empty until STOP is predicted or the safety limit is hit.
+        # T=0 is in-distribution because k=N training examples teach the model
+        # what to insert first from an empty sequence.
+        max_gen = val_dataset.n_max * 2 + val_dataset.m_max * 2 + 4
         x = torch.tensor([], dtype=torch.long)
-        for _ in range(N):
-            x, _, _ = generate_step(model, x, device)
+        for _ in range(max_gen):
+            x_next, _, token = generate_step(model, x, device)
+            if token == STOP_TOKEN:
+                break
+            x = x_next
 
         toks     = x.tolist()
         is_valid = is_valid_dyck2(toks)

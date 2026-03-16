@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from model import TopoDiffModel, TopoDiffConfig
-from data import TOKEN_NAMES, VOCAB_SIZE, PAD_TOKEN, A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN
+from data import TOKEN_NAMES, VOCAB_SIZE, PAD_TOKEN, A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN, STOP_TOKEN
 
 
 @torch.no_grad()
@@ -38,9 +38,8 @@ def generate_step(
     x = x_t.unsqueeze(0).to(device)          # (1, L)
     slot_logits, token_logits = model(x)      # (1, L+1), (1, L+1, V)
 
-    # Mask PAD (token 0) — it is a padding artefact, not a real vocabulary item.
-    # The model sees PAD frequently in training inputs and can learn spurious
-    # associations; hard-masking it here prevents it from ever being inserted.
+    # Mask PAD (token 0) — padding artefact, never a valid insertion.
+    # STOP_TOKEN is intentionally NOT masked — the model may predict it freely.
     token_logits[:, :, PAD_TOKEN] = float('-inf')
 
     # Joint log-probability over all (slot, token) pairs
@@ -65,29 +64,35 @@ def generate_step(
 def generate(
     model: TopoDiffModel,
     start_tokens: list[int],
-    target_len: int,
+    max_len: int,
     device: str | torch.device,
     verbose: bool = True,
 ) -> tuple[torch.Tensor, list[list[int]]]:
     """
-    Grow a sequence from start_tokens to target_len by repeated insertion.
+    Grow a sequence from start_tokens until STOP_TOKEN is predicted or max_len
+    tokens have been inserted.
 
     Args:
         model        : TopoDiffModel
-        start_tokens : initial (possibly corrupted) token ids
-        target_len   : desired final length
+        start_tokens : initial token ids (may be empty)
+        max_len      : hard upper bound on sequence length (safety limit)
         device       : torch device
         verbose      : print each insertion step
 
     Returns:
-        x       : (target_len,) final sequence
-        history : list of intermediate sequences
+        x       : final sequence (without STOP token)
+        history : list of intermediate sequences (one entry per insertion)
     """
     x = torch.tensor(start_tokens, dtype=torch.long)
     history = [x.tolist()]
 
-    while len(x) < target_len:
-        x, slot, token = generate_step(model, x, device)
+    while len(x) < max_len:
+        x_next, slot, token = generate_step(model, x, device)
+        if token == STOP_TOKEN:
+            if verbose:
+                print(f"  [STOP] after {len(x)} tokens")
+            break
+        x = x_next
         history.append(x.tolist())
         if verbose:
             tok_str = [TOKEN_NAMES.get(t, str(t)) for t in x.tolist()]
@@ -204,6 +209,6 @@ if __name__ == '__main__':
     start = [name_to_tok[t.strip()] for t in args.start.split(',')]
     print(f'Starting from: {[TOKEN_NAMES[t] for t in start]}')
 
-    x, history = generate(model, start, args.target_len, device, verbose=True)
+    x, history = generate(model, start, max_len=args.target_len, device=device, verbose=True)
     final_str = [TOKEN_NAMES.get(t, str(t)) for t in x.tolist()]
     print(f'\nFinal sequence ({len(x)} tokens): {final_str}')

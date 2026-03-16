@@ -26,9 +26,17 @@ A_TOKEN    = 1
 B_TOKEN    = 2
 C_TOKEN    = 3
 D_TOKEN    = 4
-VOCAB_SIZE = 5
+STOP_TOKEN = 5
+VOCAB_SIZE = 6
 
-TOKEN_NAMES = {PAD_TOKEN: 'PAD', A_TOKEN: 'a', B_TOKEN: 'b', C_TOKEN: 'c', D_TOKEN: 'd'}
+TOKEN_NAMES = {
+    PAD_TOKEN:  'PAD',
+    A_TOKEN:    'a',
+    B_TOKEN:    'b',
+    C_TOKEN:    'c',
+    D_TOKEN:    'd',
+    STOP_TOKEN: '[STOP]',
+}
 
 
 def is_valid_dyck2(tokens: list[int]) -> bool:
@@ -103,7 +111,7 @@ def corrupt_sequence_multi(seq: list[int], k: int) -> tuple[list[int], int, int]
         target_token : the token that should be inserted at target_slot
     """
     N = len(seq)
-    assert 1 <= k < N, f"k={k} must be in [1, N-1] for N={N}"
+    assert 1 <= k <= N, f"k={k} must be in [1, N] for N={N}"
 
     del_indices  = sorted(np.random.choice(N, size=k, replace=False).tolist())
     del_set      = set(del_indices)
@@ -162,10 +170,20 @@ class AnBmCnDmDataset(Dataset):
     def __getitem__(self, idx: int) -> dict:
         seq = self._sequences[idx]
         N   = len(seq)
-        # Sample corruption level uniformly: k in {1, ..., N-1}.
-        # This trains the model at every noise level so it can generate from empty.
-        k = int(np.random.randint(1, N))
-        corrupted, del_idx, del_token = corrupt_sequence_multi(seq, k)
+        # Sample corruption level uniformly: k in {0, ..., N}.
+        # k=0  → sequence is complete, target is STOP_TOKEN.
+        # k=N  → sequence is fully empty, target is a random token at slot 0.
+        # 0<k<N → k tokens deleted, target is one of the deleted tokens.
+        # Including k=N makes T=0 (empty) in-distribution: the gap representation
+        # seen at generation start (gap_mlp(bos_emb, eos_emb)) is identical to
+        # what the model sees for k=N training examples, so no length guard is needed.
+        k = int(np.random.randint(0, N + 1))
+        if k == 0:
+            corrupted = seq          # no deletion
+            del_idx   = 0            # canonical slot for STOP
+            del_token = STOP_TOKEN
+        else:
+            corrupted, del_idx, del_token = corrupt_sequence_multi(seq, k)
 
         L = len(corrupted)  # actual (pre-pad) length
         pad_len = self.max_seq_len - L
