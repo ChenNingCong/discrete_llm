@@ -97,6 +97,86 @@ def generate(
 
 
 # ---------------------------------------------------------------------------
+# Batched generation
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def generate_batch(
+    model: TopoDiffModel,
+    n_sequences: int,
+    target_len: int,
+    device: str | torch.device,
+    start_tokens: list[int] | None = None,
+) -> torch.Tensor:
+    """
+    Generate n_sequences in parallel using a single batched forward pass per
+    insertion step.
+
+    Because every sequence receives exactly one insertion per step and all
+    start at the same length, the batch tensor is uniformly shaped throughout
+    — no variable-length padding is ever needed.
+
+    Args:
+        model        : TopoDiffModel (in eval mode)
+        n_sequences  : number of sequences to generate in parallel
+        target_len   : desired final length for every sequence
+        device       : torch device
+        start_tokens : common seed for all sequences (default: empty)
+
+    Returns:
+        x : (n_sequences, target_len) long tensor of generated token ids
+    """
+    model.eval()
+    init = list(start_tokens) if start_tokens else []
+    n_insert = target_len - len(init)
+    assert n_insert >= 0, "start_tokens longer than target_len"
+
+    # Initialise batch — all sequences share the same seed
+    if init:
+        x = torch.tensor(init, dtype=torch.long, device=device)
+        x = x.unsqueeze(0).expand(n_sequences, -1).clone()   # (B, L0)
+    else:
+        x = torch.zeros(n_sequences, 0, dtype=torch.long, device=device)
+
+    B = n_sequences
+    for _ in range(n_insert):
+        L = x.size(1)
+
+        # Single batched forward pass — no padding mask needed (all same length)
+        slot_logits, token_logits = model(x)     # (B, L+1), (B, L+1, V)
+        token_logits[:, :, PAD_TOKEN] = float('-inf')
+
+        log_slot  = F.log_softmax(slot_logits,  dim=-1)      # (B, L+1)
+        log_token = F.log_softmax(token_logits, dim=-1)      # (B, L+1, V)
+        joint     = log_slot.unsqueeze(-1) + log_token       # (B, L+1, V)
+
+        V    = token_logits.size(-1)
+        best = joint.view(B, -1).argmax(dim=-1)              # (B,)
+        best_slots  = best // V                              # (B,)
+        best_tokens = best  % V                              # (B,)
+
+        # Vectorised insertion: build x_new of shape (B, L+1)
+        # For new position j in each row i:
+        #   j < slot[i]  → x[i, j]      (unchanged prefix)
+        #   j == slot[i] → best_token[i] (new token)
+        #   j > slot[i]  → x[i, j-1]   (shifted suffix)
+        pos        = torch.arange(L + 1, device=device).unsqueeze(0).expand(B, -1)
+        slots      = best_slots.unsqueeze(1)                 # (B, 1)
+        after_mask = pos > slots                             # (B, L+1)
+        src        = (pos - after_mask.long()).clamp(max=max(L - 1, 0))  # (B, L+1)
+
+        if L > 0:
+            x_new = x.gather(1, src)
+        else:
+            x_new = torch.zeros(B, 1, dtype=torch.long, device=device)
+
+        at_slot = (pos == slots)                             # (B, L+1)
+        x = torch.where(at_slot, best_tokens.unsqueeze(1).expand_as(x_new), x_new)
+
+    return x   # (B, target_len)
+
+
+# ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 

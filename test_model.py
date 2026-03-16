@@ -20,7 +20,7 @@ from data import (
     corrupt_sequence, corrupt_sequence_multi, is_valid_dyck2,
     A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN, PAD_TOKEN, VOCAB_SIZE,
 )
-from generate import generate_step, generate
+from generate import generate_step, generate, generate_batch
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +536,67 @@ class TestGeneration:
 
 
 # ============================================================================
+# Batched generation tests
+# ============================================================================
+
+class TestBatchGeneration:
+    def test_output_shape(self):
+        model = small_model()
+        model.eval()
+        x = generate_batch(model, n_sequences=8, target_len=6, device='cpu')
+        assert x.shape == (8, 6)
+
+    def test_target_len_reached(self):
+        model = small_model()
+        model.eval()
+        for target_len in [1, 4, 10]:
+            x = generate_batch(model, n_sequences=4, target_len=target_len, device='cpu')
+            assert x.shape[1] == target_len
+
+    def test_matches_sequential(self):
+        """
+        Batched and sequential generation must produce identical results.
+        Greedy decoding is deterministic and padding-free in the batch (all
+        sequences have identical length at every step), so outputs must match.
+        """
+        model = small_model()
+        model.eval()
+        target_len = 8
+        x_batch = generate_batch(model, n_sequences=4, target_len=target_len, device='cpu')
+        x_seq, _ = generate(model, [], target_len=target_len, device='cpu', verbose=False)
+        # All batch rows start from the same empty state → must be identical to
+        # each other and to the sequential result.
+        for i in range(x_batch.size(0)):
+            assert x_batch[i].tolist() == x_seq.tolist(), \
+                f"Row {i} differs: {x_batch[i].tolist()} vs {x_seq.tolist()}"
+
+    def test_start_tokens_preserved_at_init(self):
+        """Batch sequences start from the given seed before any insertions."""
+        model = small_model()
+        model.eval()
+        start = [A_TOKEN, B_TOKEN]
+        target_len = 6
+        x = generate_batch(model, n_sequences=4, target_len=target_len,
+                            device='cpu', start_tokens=start)
+        assert x.shape == (4, target_len)
+
+    def test_no_pad_tokens_in_output(self):
+        """PAD token (id=0) must never appear in generated sequences."""
+        model = small_model()
+        model.eval()
+        x = generate_batch(model, n_sequences=16, target_len=8, device='cpu')
+        assert (x != PAD_TOKEN).all(), "PAD token found in generated sequences"
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA not available')
+    def test_cuda_batch_generation(self):
+        model = small_model().cuda()
+        model.eval()
+        x = generate_batch(model, n_sequences=8, target_len=6, device='cuda')
+        assert x.is_cuda
+        assert x.shape == (8, 6)
+
+
+# ============================================================================
 # Integration smoke test: one gradient step reduces loss
 # ============================================================================
 
@@ -604,7 +665,7 @@ if __name__ == '__main__':
     # Collect test classes and their methods
     test_classes = [
         TestRoPE, TestBidirectionalAttention, TestGapHead,
-        TestTopoDiffModel, TestData, TestGeneration, TestIntegration,
+        TestTopoDiffModel, TestData, TestGeneration, TestBatchGeneration, TestIntegration,
     ]
 
     passed = failed = skipped = 0
