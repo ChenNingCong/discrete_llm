@@ -113,12 +113,6 @@ def corrupt_sequence_multi(seq: list[int], k: int) -> tuple[list[int], int, int]
     N = len(seq)
     assert 1 <= k <= N, f"k={k} must be in [1, N] for N={N}"
 
-    if k == N:
-        # All tokens deleted → empty sequence.  Only slot 0 exists; target is
-        # a uniformly random token from the original sequence.
-        rank         = int(np.random.randint(0, N))
-        return [], 0, seq[rank]
-
     del_indices  = sorted(np.random.choice(N, size=k, replace=False).tolist())
     del_set      = set(del_indices)
     corrupted    = [seq[i] for i in range(N) if i not in del_set]
