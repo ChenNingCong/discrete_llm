@@ -180,10 +180,15 @@ def generation_eval(
         tgt_m      = x_original.count(B_TOKEN)
 
         # Grow from empty until STOP is predicted or the safety limit is hit.
+        # STOP is only allowed once the sequence is at least as long as the
+        # shortest valid dyck2 string (2*n_min + 2*m_min), preventing the
+        # model from stopping on the OOD empty-sequence input.
+        min_len = val_dataset.n_min * 2 + val_dataset.m_min * 2
         max_gen = val_dataset.n_max * 2 + val_dataset.m_max * 2 + 4
         x = torch.tensor([], dtype=torch.long)
         for _ in range(max_gen):
-            x_next, _, token = generate_step(model, x, device)
+            x_next, _, token = generate_step(model, x, device,
+                                             allow_stop=len(x) >= min_len)
             if token == STOP_TOKEN:
                 break
             x = x_next
