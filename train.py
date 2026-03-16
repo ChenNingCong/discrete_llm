@@ -54,7 +54,7 @@ def parse_args():
     # Sampling / generation eval
     p.add_argument('--sample_every',  type=int,   default=0,
                    help='Run generation eval every N epochs (0 = off).')
-    p.add_argument('--n_gen_eval',    type=int,   default=256,
+    p.add_argument('--n_gen_eval',    type=int,   default=1024,
                    help='Number of val sequences used for generation accuracy.')
     p.add_argument('--n_show',        type=int,   default=4,
                    help='Number of example generations to print per eval.')
@@ -146,17 +146,18 @@ def generation_eval(
     until it reaches the target length 2n+2m.  We then check whether the
     result is a valid a^n b^m c^n d^m string.
 
-    This is intentionally different from the one-step recovery used during
-    training.  One-step recovery makes exact_acc == dyck2_acc trivially (the
-    block structure is so rigid that valid ↔ exact), so it cannot distinguish
-    the two metrics.  Multi-step generation from scratch has no single ground-
-    truth sequence, making dyck2_acc the meaningful standalone signal.
+    Additionally, for valid sequences we compute the KL divergence between
+    the empirical (gen_n, gen_m) distribution and the target uniform
+    distribution over [n_min, n_max] x [m_min, m_max].  This detects mode
+    collapse (e.g. model always generates the same n or m).
 
     Returns:
-        metrics : {'gen/dyck2_acc': float}
+        metrics : dict with gen/dyck2_acc, gen/kl_nm, gen/frac_in_range
         table   : wandb.Table with one row per generated example
     """
-    from data import A_TOKEN, generate_sequence
+    import math
+    from collections import Counter
+    from data import A_TOKEN, B_TOKEN
 
     model.eval()
     n_eval = min(n_eval, len(val_dataset))
@@ -164,65 +165,91 @@ def generation_eval(
 
     table = wandb.Table(columns=[
         'epoch', 'target_n', 'target_m', 'target_len',
-        'generated', 'dyck2_valid',
+        'gen_n', 'gen_m', 'generated', 'dyck2_valid',
     ])
 
     n_valid = 0
     shown   = 0
+    valid_nm_counts: Counter = Counter()   # (gen_n, gen_m) for valid sequences
 
     for i in indices:
-        item = val_dataset[i]
-        # Recover the target (n, m) from the clean sequence stored implicitly
-        # via target_slot / target_token: reconstruct the clean sequence and
-        # count blocks.
-        L           = item['seq_len'].item()          # corrupted length
-        x_corrupted = item['x'][:L]
-        tgt_slot    = item['target_slot'].item()
-        tgt_token   = item['target_token'].item()
-        x_clean = torch.cat([
-            x_corrupted[:tgt_slot],
-            torch.tensor([tgt_token], dtype=torch.long),
-            x_corrupted[tgt_slot:],
-        ])
-        target_len = len(x_clean)                     # = L + 1
+        # Use the original clean sequence stored in the dataset (before any corruption)
+        x_original = val_dataset._sequences[i]        # list[int], length N
+        N          = len(x_original)
+        tgt_n      = x_original.count(A_TOKEN)
+        tgt_m      = x_original.count(B_TOKEN)
 
-        # Grow from an empty sequence to target_len via repeated insertion.
+        # Grow from an empty sequence to N tokens via repeated insertion.
         x = torch.tensor([], dtype=torch.long)
-        for _ in range(target_len):
+        for _ in range(N):
             x, _, _ = generate_step(model, x, device)
 
-        is_valid = is_valid_dyck2(x.tolist())
+        toks     = x.tolist()
+        is_valid = is_valid_dyck2(toks)
+        gen_n    = toks.count(A_TOKEN)
+        gen_m    = toks.count(B_TOKEN)
         n_valid += is_valid
+        if is_valid:
+            valid_nm_counts[(gen_n, gen_m)] += 1
 
-        # Count blocks to report n, m for the generated sequence
-        toks = x.tolist()
-        gen_n = toks.count(A_TOKEN)
-        gen_m = toks.count(2)  # B_TOKEN = 2
         gen_str = ' '.join(TOKEN_NAMES.get(t, str(t)) for t in toks)
-
-        # Target n, m from clean reference
-        clean = x_clean.tolist()
-        tgt_n = clean.count(A_TOKEN)
-        tgt_m = clean.count(2)
-
-        table.add_data(epoch, tgt_n, tgt_m, target_len, gen_str, is_valid)
+        table.add_data(epoch, tgt_n, tgt_m, N, gen_n, gen_m, gen_str, is_valid)
 
         if shown < n_show and log is not None:
             shown += 1
             tag = '✓ valid' if is_valid else '✗ invalid'
             log.info(
                 f'\n'
-                f'  target     : a^{tgt_n} b^{tgt_m} c^{tgt_n} d^{tgt_m} '
-                f'(len={target_len})\n'
-                f'  generated  : [{gen_str}]  {tag}'
+                f'  target     : a^{tgt_n} b^{tgt_m} c^{tgt_n} d^{tgt_m} (len={N})\n'
+                f'  generated  : a^{gen_n} b^{gen_m} c^{gen_n} d^{gen_m} '
+                f'[{gen_str}]  {tag}'
             )
 
-    metrics = {'gen/dyck2_acc': n_valid / n_eval}
+    # ------------------------------------------------------------------
+    # KL divergence: empirical (gen_n, gen_m) over valid seqs vs uniform
+    # ------------------------------------------------------------------
+    n_min, n_max = val_dataset.n_min, val_dataset.n_max
+    m_min, m_max = val_dataset.m_min, val_dataset.m_max
+    all_pairs   = [(n, m) for n in range(n_min, n_max + 1)
+                           for m in range(m_min, m_max + 1)]
+    in_range_set = set(all_pairs)
+    q_uniform    = 1.0 / len(all_pairs)   # target probability per (n, m) pair
+
+    kl_nm        = float('nan')
+    frac_in_range = float('nan')
+    if n_valid > 0:
+        total_valid   = sum(valid_nm_counts.values())
+        in_range      = sum(c for nm, c in valid_nm_counts.items() if nm in in_range_set)
+        frac_in_range = in_range / total_valid
+
+        # KL(P_empirical || Q_uniform) summed only over in-range pairs.
+        # Out-of-range pairs where Q=0 contribute infinite KL; we track them
+        # separately via frac_in_range.
+        kl_nm = 0.0
+        for pair, count in valid_nm_counts.items():
+            if pair not in in_range_set:
+                continue
+            p = count / total_valid
+            kl_nm += p * math.log(p / q_uniform)
+
+        if log is not None:
+            top5 = valid_nm_counts.most_common(5)
+            log.info(
+                f'  (n,m) distribution over {n_valid} valid seqs — '
+                f'KL={kl_nm:.4f}  in-range={frac_in_range:.3f}\n'
+                f'  top-5 (n,m): {top5}'
+            )
+
+    metrics = {
+        'gen/dyck2_acc':   n_valid / n_eval,
+        'gen/kl_nm':       kl_nm,
+        'gen/frac_in_range': frac_in_range,
+    }
 
     if log is not None:
         log.info(
             f'Generation eval ({n_eval} samples, grown from empty) — '
-            f'dyck2_acc: {n_valid/n_eval:.3f}'
+            f'dyck2_acc: {n_valid/n_eval:.3f}  kl_nm: {kl_nm:.4f}'
         )
 
     return metrics, table
@@ -241,7 +268,7 @@ def main():
         args.train_size = 512
         args.val_size   = 128
         args.num_epochs = 2
-        args.n_gen_eval = 32
+        args.n_gen_eval = 64
         args.sample_every = 1   # force generation eval every epoch
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
