@@ -15,7 +15,7 @@ import logging
 
 import torch
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 import wandb
 
 from model import TopoDiffModel, TopoDiffConfig
@@ -44,6 +44,7 @@ def parse_args():
     # Training
     p.add_argument('--batch_size',    type=int,   default=256)
     p.add_argument('--lr',            type=float, default=3e-4)
+    p.add_argument('--warmup_epochs', type=int,   default=5,   help='linear LR warmup epochs')
     p.add_argument('--weight_decay',  type=float, default=0.01)
     p.add_argument('--grad_clip',     type=float, default=1.0)
     p.add_argument('--num_epochs',    type=int,   default=50)
@@ -375,7 +376,11 @@ def main():
     # Optimiser & scheduler
     # -------------------------------------------------------------------------
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = CosineAnnealingLR(optimizer, T_max=args.num_epochs, eta_min=args.lr * 0.1)
+    warmup_epochs = min(args.warmup_epochs, args.num_epochs)
+    cosine_epochs = max(args.num_epochs - warmup_epochs, 1)
+    warmup_sched = LinearLR(optimizer, start_factor=1e-8 / args.lr, end_factor=1.0, total_iters=warmup_epochs)
+    cosine_sched = CosineAnnealingLR(optimizer, T_max=cosine_epochs, eta_min=args.lr * 0.1)
+    scheduler = SequentialLR(optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs])
 
     best_val_loss = float('inf')
 

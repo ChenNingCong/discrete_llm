@@ -19,21 +19,22 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python train.py \
-    --n_layer 6 \
+    --n_layer 10 \
     --n_head  8 \
-    --n_embd  256 \
+    --n_embd  32 \
     --max_seq_len 64 \
-    --n_min 2 --n_max 8 \
-    --m_min 2 --m_max 8 \
+    --n_min 2 --n_max 16 \
+    --m_min 2 --m_max 16 \
     --train_size 50000 \
     --val_size   5000  \
-    --batch_size 256   \
+    --batch_size 16   \
     --lr 3e-4          \
-    --num_epochs 50    \
+    --num_epochs 200    \
     --sample_every 5   \
     --n_gen_eval 2048   \
     --n_show 4         \
     --wandb_project topodiff \
     --output_dir checkpoints \
     --seed 42 \
+    --warmup_epochs 5 \
     "$@"
