@@ -1,0 +1,434 @@
+"""
+Training script for the Topological Diffusion model on the a^n b^m c^n d^m task.
+
+Usage:
+    python train.py                             # default settings
+    python train.py --n_max 12 --m_max 12     # larger sequences
+    python train.py --wandb_dry_run           # smoke-test W&B, then delete the run
+    python train.py --sample_every 5          # generation eval every 5 epochs
+"""
+
+import os
+import time
+import argparse
+import logging
+
+import torch
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+import wandb
+
+from model import TopoDiffModel, TopoDiffConfig
+from data import get_dataloader, VOCAB_SIZE, AnBmCnDmDataset, is_valid_dyck2, TOKEN_NAMES
+from generate import generate_step
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    # Model
+    p.add_argument('--n_layer',     type=int,   default=6)
+    p.add_argument('--n_head',      type=int,   default=8)
+    p.add_argument('--n_embd',      type=int,   default=256)
+    p.add_argument('--max_seq_len', type=int,   default=64)
+    # Data
+    p.add_argument('--n_min',       type=int,   default=2)
+    p.add_argument('--n_max',       type=int,   default=8)
+    p.add_argument('--m_min',       type=int,   default=2)
+    p.add_argument('--m_max',       type=int,   default=8)
+    p.add_argument('--train_size',  type=int,   default=50_000)
+    p.add_argument('--val_size',    type=int,   default=5_000)
+    # Training
+    p.add_argument('--batch_size',    type=int,   default=256)
+    p.add_argument('--lr',            type=float, default=3e-4)
+    p.add_argument('--weight_decay',  type=float, default=0.01)
+    p.add_argument('--grad_clip',     type=float, default=1.0)
+    p.add_argument('--num_epochs',    type=int,   default=50)
+    p.add_argument('--compile',       type=int,   default=0,
+                   help='Use torch.compile (0=off, 1=on).')
+    p.add_argument('--output_dir',    type=str,   default='checkpoints')
+    p.add_argument('--seed',          type=int,   default=42)
+    # Sampling / generation eval
+    p.add_argument('--sample_every',  type=int,   default=0,
+                   help='Run generation eval every N epochs (0 = off).')
+    p.add_argument('--n_gen_eval',    type=int,   default=256,
+                   help='Number of val sequences used for generation accuracy.')
+    p.add_argument('--n_show',        type=int,   default=4,
+                   help='Number of example generations to print per eval.')
+    # W&B
+    p.add_argument('--wandb_project',  type=str,  default='topodiff')
+    p.add_argument('--wandb_run_name', type=str,  default='',
+                   help='Run name; auto-generated from key hyperparams if empty.')
+    p.add_argument('--wandb_offline',  action='store_true',
+                   help='Log to disk only (wandb offline mode).')
+    p.add_argument('--wandb_dry_run',  action='store_true',
+                   help='Run 2 epochs on a tiny dataset to verify W&B logging, '
+                        'then automatically delete the run from W&B.')
+    return p.parse_args()
+
+
+def make_run_name(args) -> str:
+    """Human-readable run name, e.g. L6H8D256_n2-8m2-8_lr3e-4_bs256_seed42."""
+    prefix = 'dry-run_' if args.wandb_dry_run else ''
+    return (
+        f'{prefix}'
+        f'L{args.n_layer}H{args.n_head}D{args.n_embd}'
+        f'_n{args.n_min}-{args.n_max}m{args.m_min}-{args.m_max}'
+        f'_lr{args.lr:.0e}'
+        f'_bs{args.batch_size}'
+        f'_seed{args.seed}'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Evaluation helpers
+# ---------------------------------------------------------------------------
+
+def evaluate(model, val_loader, device):
+    model.eval()
+    total_loss = total_ptr = total_val = 0.0
+    correct_slot = correct_token = n_total = 0
+
+    with torch.no_grad():
+        for batch in val_loader:
+            x            = batch['x'].to(device)
+            padding_mask = batch['padding_mask'].to(device)
+            valid_slots  = batch['valid_slots'].to(device)
+            target_slot  = batch['target_slot'].to(device)
+            target_token = batch['target_token'].to(device)
+
+            slot_logits, token_logits = model(x, padding_mask)
+            loss, l_ptr, l_val = model.compute_loss(
+                slot_logits, token_logits, target_slot, target_token, valid_slots
+            )
+
+            B = x.size(0)
+            total_loss += loss.item()
+            total_ptr  += l_ptr.item()
+            total_val  += l_val.item()
+
+            pred_slot = slot_logits.argmax(dim=-1)
+            correct_slot += (pred_slot == target_slot).sum().item()
+
+            idx = target_slot.view(B, 1, 1).expand(B, 1, token_logits.size(-1))
+            tok = token_logits.gather(1, idx).squeeze(1)
+            correct_token += (tok.argmax(-1) == target_token).sum().item()
+            n_total += B
+
+    n = len(val_loader)
+    return {
+        'val/loss':       total_loss / n,
+        'val/ptr_loss':   total_ptr  / n,
+        'val/token_loss': total_val  / n,
+        'val/slot_acc':   correct_slot  / n_total,
+        'val/token_acc':  correct_token / n_total,
+    }
+
+
+@torch.no_grad()
+def generation_eval(
+    model: TopoDiffModel,
+    val_dataset: AnBmCnDmDataset,
+    device: str,
+    epoch: int,
+    n_eval: int = 256,
+    n_show: int = 4,
+    log=None,
+) -> tuple[dict, wandb.Table]:
+    """
+    One-step recovery evaluation on the a^n b^m c^n d^m language.
+
+    For each sampled val item:
+      1. Extract the unpadded corrupted sequence.
+      2. Run generate_step to insert one token (recovering original length).
+      3. Check dyck-2 validity and exact match against the original.
+
+    Returns:
+        metrics : scalar metrics dict  (gen/dyck2_acc, gen/exact_acc)
+        table   : wandb.Table with per-example rows (all n_eval samples)
+    """
+    model.eval()
+    n_eval = min(n_eval, len(val_dataset))
+    indices = torch.randperm(len(val_dataset))[:n_eval].tolist()
+
+    table = wandb.Table(columns=[
+        'epoch', 'corrupted', 'generated', 'clean_ref', 'dyck2_valid', 'exact_match',
+    ])
+
+    n_valid = n_exact = 0
+    shown = 0
+
+    for i in indices:
+        item        = val_dataset[i]
+        L           = item['seq_len'].item()
+        x_corrupted = item['x'][:L]
+        tgt_slot    = item['target_slot'].item()
+        tgt_token   = item['target_token'].item()
+
+        x_clean = torch.cat([
+            x_corrupted[:tgt_slot],
+            torch.tensor([tgt_token], dtype=torch.long),
+            x_corrupted[tgt_slot:],
+        ])
+
+        x_gen, _, _ = generate_step(model, x_corrupted, device)
+
+        is_valid = is_valid_dyck2(x_gen.tolist())
+        is_exact = x_gen.tolist() == x_clean.tolist()
+        n_valid += is_valid
+        n_exact += is_exact
+
+        corrupt_str = ' '.join(TOKEN_NAMES[t.item()] for t in x_corrupted)
+        gen_str     = ' '.join(TOKEN_NAMES[t.item()] for t in x_gen)
+        clean_str   = ' '.join(TOKEN_NAMES[t.item()] for t in x_clean)
+
+        table.add_data(epoch, corrupt_str, gen_str, clean_str, is_valid, is_exact)
+
+        if shown < n_show and log is not None:
+            shown += 1
+            tag = ('✓ valid+exact' if is_exact else
+                   '~ valid'       if is_valid else
+                   '✗ invalid')
+            log.info(
+                f'\n'
+                f'  corrupted : [{corrupt_str}]\n'
+                f'  generated : [{gen_str}]  {tag}\n'
+                f'  clean ref : [{clean_str}]'
+            )
+
+    metrics = {
+        'gen/dyck2_acc': n_valid / n_eval,
+        'gen/exact_acc': n_exact / n_eval,
+    }
+
+    if log is not None:
+        log.info(
+            f'Generation eval ({n_eval} samples) — '
+            f'dyck2_acc: {n_valid/n_eval:.3f}  exact_acc: {n_exact/n_eval:.3f}'
+        )
+
+    return metrics, table
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    args = parse_args()
+    torch.manual_seed(args.seed)
+
+    # Dry-run overrides: minimal dataset / epochs just to exercise the pipeline
+    if args.wandb_dry_run:
+        args.train_size = 512
+        args.val_size   = 128
+        args.num_epochs = 2
+        args.n_gen_eval = 32
+        args.sample_every = 1   # force generation eval every epoch
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    if device == 'cuda':
+        torch.cuda.manual_seed(args.seed)
+        torch.set_float32_matmul_precision('high')
+
+    run_name = args.wandb_run_name or make_run_name(args)
+
+    if args.wandb_offline:
+        os.environ['WANDB_MODE'] = 'offline'
+
+    # -------------------------------------------------------------------------
+    # Local log file
+    # -------------------------------------------------------------------------
+    os.makedirs(args.output_dir, exist_ok=True)
+    log_path = os.path.join(args.output_dir, f'{run_name}.log')
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s  %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+        handlers=[
+            logging.FileHandler(log_path),
+            logging.StreamHandler(),
+        ],
+    )
+    log = logging.getLogger(__name__)
+    log.info(f'Run:        {run_name}')
+    log.info(f'Log file:   {log_path}')
+    log.info(f'Args:       {vars(args)}')
+    if args.wandb_dry_run:
+        log.info('*** DRY RUN — run will be deleted from W&B after completion ***')
+
+    # -------------------------------------------------------------------------
+    # W&B initialisation
+    # -------------------------------------------------------------------------
+    tags = [
+        f'n{args.n_min}-{args.n_max}',
+        f'm{args.m_min}-{args.m_max}',
+        f'L{args.n_layer}H{args.n_head}D{args.n_embd}',
+        device,
+    ]
+    if args.wandb_dry_run:
+        tags.append('dry-run')
+
+    wandb.init(
+        project=args.wandb_project,
+        name=run_name,
+        config=vars(args),
+        tags=tags,
+    )
+
+    # -------------------------------------------------------------------------
+    # Model
+    # -------------------------------------------------------------------------
+    config = TopoDiffConfig(
+        vocab_size   = VOCAB_SIZE,
+        max_seq_len  = args.max_seq_len,
+        n_layer      = args.n_layer,
+        n_head       = args.n_head,
+        n_embd       = args.n_embd,
+    )
+    model = TopoDiffModel(config).to(device)
+    if args.compile:
+        log.info('Compiling model with torch.compile ...')
+        model = torch.compile(model)
+
+    n_params = sum(p.numel() for p in model.parameters())
+    log.info(f'Device:     {device}')
+    log.info(f'Parameters: {n_params:,}')
+    wandb.config.update({'n_params': n_params}, allow_val_change=True)
+    wandb.watch(model, log='gradients', log_freq=100)
+
+    # -------------------------------------------------------------------------
+    # Data
+    # -------------------------------------------------------------------------
+    train_loader = get_dataloader(
+        n_min=args.n_min, n_max=args.n_max, m_min=args.m_min, m_max=args.m_max,
+        size=args.train_size, max_seq_len=args.max_seq_len,
+        batch_size=args.batch_size, shuffle=True, seed=args.seed,
+    )
+    val_loader = get_dataloader(
+        n_min=args.n_min, n_max=args.n_max, m_min=args.m_min, m_max=args.m_max,
+        size=args.val_size, max_seq_len=args.max_seq_len,
+        batch_size=args.batch_size, shuffle=False, seed=args.seed + 1,
+    )
+    # Bare dataset for generation eval (no padding, one sequence at a time)
+    val_dataset = AnBmCnDmDataset(
+        n_min=args.n_min, n_max=args.n_max, m_min=args.m_min, m_max=args.m_max,
+        size=args.val_size, max_seq_len=args.max_seq_len, seed=args.seed + 1,
+    )
+
+    # -------------------------------------------------------------------------
+    # Optimiser & scheduler
+    # -------------------------------------------------------------------------
+    optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = CosineAnnealingLR(optimizer, T_max=args.num_epochs, eta_min=args.lr * 0.1)
+
+    best_val_loss = float('inf')
+
+    # -------------------------------------------------------------------------
+    # Training loop
+    # -------------------------------------------------------------------------
+    for epoch in range(args.num_epochs):
+        model.train()
+        t0 = time.time()
+        total_loss = total_ptr = total_tok = 0.0
+        n_batches = 0
+
+        for batch in train_loader:
+            x            = batch['x'].to(device)
+            padding_mask = batch['padding_mask'].to(device)
+            valid_slots  = batch['valid_slots'].to(device)
+            target_slot  = batch['target_slot'].to(device)
+            target_token = batch['target_token'].to(device)
+
+            slot_logits, token_logits = model(x, padding_mask)
+            loss, l_ptr, l_tok = model.compute_loss(
+                slot_logits, token_logits, target_slot, target_token, valid_slots
+            )
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            optimizer.step()
+
+            total_loss += loss.item()
+            total_ptr  += l_ptr.item()
+            total_tok  += l_tok.item()
+            n_batches  += 1
+
+        scheduler.step()
+        t1 = time.time()
+        epoch_time = t1 - t0
+        lr_current = scheduler.get_last_lr()[0]
+
+        val_metrics = evaluate(model, val_loader, device)
+
+        train_metrics = {
+            'train/loss':         total_loss / n_batches,
+            'train/ptr_loss':     total_ptr  / n_batches,
+            'train/token_loss':   total_tok  / n_batches,
+            'train/grad_norm':    grad_norm.item(),
+            'train/lr':           lr_current,
+            'train/epoch_time_s': epoch_time,
+            'epoch':              epoch + 1,
+        }
+
+        log.info(
+            f'Epoch {epoch+1:3d}/{args.num_epochs} | '
+            f'train {train_metrics["train/loss"]:.4f} '
+            f'(ptr {train_metrics["train/ptr_loss"]:.4f} '
+            f'tok {train_metrics["train/token_loss"]:.4f}) | '
+            f'val {val_metrics["val/loss"]:.4f} | '
+            f'slot_acc {val_metrics["val/slot_acc"]:.3f} '
+            f'tok_acc {val_metrics["val/token_acc"]:.3f} | '
+            f'lr {lr_current:.1e} | '
+            f'{epoch_time:.1f}s'
+        )
+
+        # Generation eval (optional, controlled by --sample_every)
+        log_payload = {**train_metrics, **val_metrics}
+        if args.sample_every > 0 and (epoch + 1) % args.sample_every == 0:
+            gen_metrics, gen_table = generation_eval(
+                model, val_dataset, device,
+                epoch=epoch + 1,
+                n_eval=args.n_gen_eval,
+                n_show=args.n_show,
+                log=log,
+            )
+            log_payload.update(gen_metrics)
+            log_payload['gen/examples'] = gen_table
+
+        wandb.log(log_payload, step=epoch + 1)
+
+        if val_metrics['val/loss'] < best_val_loss:
+            best_val_loss = val_metrics['val/loss']
+            ckpt_path = os.path.join(args.output_dir, f'{run_name}_best.pt')
+            torch.save(
+                {'config': config, 'model': model.state_dict(), 'args': args},
+                ckpt_path,
+            )
+            wandb.save(ckpt_path)
+
+    log.info(f'Training complete. Best val loss: {best_val_loss:.4f}')
+    wandb.summary['best_val_loss'] = best_val_loss
+
+    # -------------------------------------------------------------------------
+    # Dry-run cleanup: delete the W&B run after finishing
+    # -------------------------------------------------------------------------
+    if args.wandb_dry_run:
+        run_path = f'{wandb.run.entity}/{wandb.run.project}/{wandb.run.id}'
+        log.info(f'Dry run complete — deleting W&B run: {run_path}')
+        wandb.finish()
+        try:
+            wandb.Api().run(run_path).delete()
+            log.info('W&B run deleted successfully.')
+        except Exception as e:
+            log.warning(f'Could not delete W&B run ({e}). Delete manually: {run_path}')
+    else:
+        wandb.finish()
+
+
+if __name__ == '__main__':
+    main()
