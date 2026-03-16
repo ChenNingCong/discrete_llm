@@ -1,57 +1,141 @@
-1. Mathematical Concept: Topological DiffusionUnlike standard Discrete Diffusion (e.g., D3PM, SEDD) which uses fixed-slot masking, this model treats language as an elastic chain.Forward Process ($q$): A token is randomly deleted, and the sequence "collapses" (shifts left) to fill the gap. Length $L \to L-1$.Backward Process ($p_\theta$): A Pointer Network identifies a gap between existing tokens and inserts a new token, "pushing" the remaining chain to the right. Length $L-1 \to L$.Invariance: By using RoPE (Rotary Positional Embeddings), the model's understanding of the relationship between token $A$ and token $C$ remains stable even if token $B$ is inserted between them.2. Architecture Modifications (nanoGPT)A. PositionalityRemove: self.transformer.wpe (Absolute Positional Embeddings).Add: RoPE in the CausalSelfAttention block.Note: Even though the process is non-autoregressive, we use a bidirectional (unmasked) transformer. RoPE ensures that as tokens shift indices, their relative phase differences—which represent their distance—remain consistent.B. The Gap-Pointer HeadFor a sequence of length $L$, there are $L+1$ insertion slots.Hidden States: $H = [h_1, h_2, \dots, h_L]$Gap Representations ($G$):$G_i = \text{MLP}(\text{concat}(h_i, h_{i+1}))$ for $i=1 \dots L-1$.Include learned [BOS] and [EOS] embeddings for the boundary gaps $G_0$ and $G_L$.Output Heads:Slot Logits: Linear(G) -> 1 (Scalar score for "How much does this gap need an insertion?").Token Logits: Linear(G) -> Vocab (Distribution over tokens for that gap).3. Training: Forward Deletion LogicPythondef train_step(model, x_0):
+# Topological Diffusion
+
+## 1. Mathematical Concept
+
+Unlike standard Discrete Diffusion (e.g., D3PM, SEDD) which uses fixed-slot masking,
+this model treats language as an **elastic chain**.
+
+**Forward Process $q$:** At noise level $t \in (0, 1]$, delete $k = \lfloor t \cdot N \rfloor$
+tokens uniformly at random (without replacement). The sequence collapses to length $N - k$.
+$t$ is sampled **uniformly** over $(0, 1]$ at each training step, so the model sees every
+noise level from nearly-complete ($t \approx 0$) to nearly-empty ($t \approx 1$).
+This is what enables generation from scratch — the model learns to insert at **all** corruption levels.
+
+**Backward Process $p_\theta$:** A Pointer Network identifies the best gap in the current
+sequence and inserts one token, physically expanding the chain by 1. Repeating this $k$ times
+recovers the full sequence.
+
+**Invariance:** RoPE (Rotary Positional Embeddings) ensures the relationship between token $A$
+and token $C$ is stable even when token $B$ is inserted between them — the relative phase
+difference encodes distance, not absolute position.
+
+---
+
+## 2. Architecture Modifications (nanoGPT)
+
+### A. Positionality
+- **Remove:** `self.transformer.wpe` (Absolute Positional Embeddings)
+- **Add:** RoPE inside `BidirectionalSelfAttention`
+- **Note:** Even though the process is non-autoregressive, we use a **bidirectional**
+  (unmasked) transformer. RoPE keeps relative distances consistent as tokens shift indices.
+
+### B. The Gap-Pointer Head
+
+For a sequence of length $L$ there are $L+1$ insertion slots.
+
+$$H = [h_1, h_2, \dots, h_L]$$
+
+**Gap Representations $G$:**
+- $G_0 = \text{MLP}(\text{concat}(\mathbf{e}_\text{BOS},\; h_1))$
+- $G_i = \text{MLP}(\text{concat}(h_i,\; h_{i+1}))$ for $i = 1 \dots L-1$
+- $G_L = \text{MLP}(\text{concat}(h_L,\; \mathbf{e}_\text{EOS}))$
+
+**Output Heads:**
+- Slot Logits: $\text{Linear}(G) \to 1$ — scalar score per gap
+- Token Logits: $\text{Linear}(G) \to V$ — vocab distribution per gap
+
+---
+
+## 3. Training: Multi-Level Corruption
+
+```python
+def train_step(model, x_0):
     """
-    x_0: [Batch, N] (Clean sequence from synthetic dataset)
+    x_0 : list of length N  (clean sequence)
     """
-    B, N = x_0.shape
-    
-    # 1. Stochastic Deletion: Pick one index to remove
-    idx = torch.randint(0, N, (1,)) 
-    target_token = x_0[:, idx]
-    
-    # 2. Shift: Create corrupted x_t (Length N-1)
-    x_t = torch.cat([x_0[:, :idx], x_0[:, idx+1:]], dim=1)
-    
-    # 3. Pass through RoPE Transformer
-    # h shape: [Batch, N-1, n_embd]
-    h = model.transformer(x_t) 
-    
-    # 4. Construct N Gap Representations for the N-1 tokens
-    gaps = model.get_gap_repr(h) # [Batch, N, 2*n_embd]
-    
-    # 5. Joint Loss Calculation
-    slot_logits, token_logits = model.heads(gaps)
-    
-    # Target: The 'idx' gap should have high slot_logit and correct token_logit
-    loss_ptr = F.cross_entropy(slot_logits, idx.repeat(B))
-    loss_val = F.cross_entropy(token_logits[:, idx, :].squeeze(1), target_token.squeeze(1))
-    
+    N = len(x_0)
+
+    # 1. Sample corruption level uniformly — this is the key change vs. single-step.
+    #    k in {1, ..., N-1} so the model sees every noise level.
+    k = random.randint(1, N - 1)
+
+    # 2. Delete k tokens at random positions (without replacement)
+    del_indices = sorted(random.sample(range(N), k))
+    corrupted   = [x_0[i] for i in range(N) if i not in set(del_indices)]
+    # len(corrupted) == N - k
+
+    # 3. Pick ONE of the k deletions as the training target (uniform).
+    #    The model is trained to reverse a single insertion step regardless of
+    #    how many tokens are missing — it doesn't need to know k.
+    rank         = random.randint(0, k - 1)          # which deletion to target
+    target_pos   = del_indices[rank]                 # position in x_0
+    target_token = x_0[target_pos]
+    # In the corrupted sequence the insertion slot =
+    #   original_pos − (number of deletions strictly before it)
+    # Since del_indices is sorted, that count equals `rank`.
+    target_slot  = target_pos - rank
+
+    # 4. Forward pass
+    slot_logits, token_logits = model(corrupted)
+
+    # 5. Joint loss
+    loss_ptr = F.cross_entropy(slot_logits, target_slot)
+    loss_val = F.cross_entropy(token_logits[target_slot], target_token)
     return loss_ptr + loss_val
-4. Inference: Atomic Backward FlowPython@torch.no_grad()
-def generate_step(model, x_t):
+```
+
+**Why this works:** Because $t$ (equivalently $k$) is sampled uniformly, the model learns
+to denoise at every noise level. At inference time, we start from an empty sequence and
+apply $N$ insertion steps — each step is in-distribution because the model saw sequences of
+every length during training.
+
+---
+
+## 4. Inference: Iterative Insertion from Empty
+
+```python
+@torch.no_grad()
+def generate(model, target_len):
     """
-    Input x_t (Length L). Output x_next (Length L+1).
+    Grow a sequence from empty to target_len via repeated insertion.
+    Each step is in-distribution (model trained at all noise levels).
     """
-    h = model.transformer(x_t)
-    gaps = model.get_gap_repr(h) 
-    
-    slot_logits, token_logits = model.heads(gaps)
-    
-    # Global Joint Probability: P(Slot, Token)
-    # We use log-space to find the best (Gap, Word) pair across the whole sequence
-    joint_log_prob = F.log_softmax(slot_logits, dim=-1).unsqueeze(-1) + \
-                     F.log_softmax(token_logits, dim=-1)
-    
-    # Find the absolute best insertion point
-    val, flat_idx = torch.max(joint_log_prob.view(-1), dim=0)
-    best_slot = flat_idx // vocab_size
-    best_token = flat_idx % vocab_size
-    
-    # Shift and Insert: This physically expands the tensor
-    x_next = torch.cat([
-        x_t[:, :best_slot], 
-        best_token.view(1, 1), 
-        x_t[:, best_slot:]
-    ], dim=1)
-    
-    return x_next
-5. Synthetic Task: Context-Sensitive Language ($a^n b^m c^n d^m$)To verify the model is learning Topological Links rather than Spatial Indices, train it on a language with interleaving dependencies.Logic: The number of a tokens must equal c, and b must equal d.Corruption: If the forward process deletes an a and its matching c, the model must find the two specific gaps (even if they are 20 tokens apart) and re-insert the pair.Verification: A fixed-position model will fail if you test on $n, m$ larger than the training set. A Pointer-Shift model with RoPE will generalize because the local "attraction" between tokens is independent of the absolute index.6. Implementation Checklist[ ] RoPE: Replace wpe with Rotary Embeddings.[ ] Gap Representation: Ensure the number of gaps is always len(x_t) + 1.[ ] Stop Condition: Add a [NO_INSERT] label or a threshold on the joint_log_prob to stop the diffusion process when the sequence is "satisfied."[ ] Padding: Use ignore_index in loss and attention masks for batching sequences of different lengths.
+    x = []
+    while len(x) < target_len:
+        slot_logits, token_logits = model(x)
+
+        # Joint log-probability P(slot, token)
+        log_p = F.log_softmax(slot_logits, dim=-1).unsqueeze(-1) \
+              + F.log_softmax(token_logits, dim=-1)
+
+        flat_idx   = log_p.view(-1).argmax()
+        best_slot  = flat_idx // vocab_size
+        best_token = flat_idx  % vocab_size
+
+        x = x[:best_slot] + [best_token] + x[best_slot:]
+
+    return x
+```
+
+---
+
+## 5. Synthetic Task: $a^n b^m c^n d^m$
+
+To verify the model learns **topological links** rather than spatial indices.
+
+- **Structure:** count(a) == count(c), count(b) == count(d), strict block order a\*b\*c\*d\*
+- **Corruption:** Delete $k \sim \text{Uniform}\{1,\dots,N-1\}$ tokens at random
+- **Verification:** A model trained only with single-step corruption (k=1) cannot generate
+  from scratch because it never sees short sequences. A model trained with multi-level
+  corruption generalises to full generation.
+
+---
+
+## 6. Implementation Checklist
+
+- [x] RoPE: Replace `wpe` with Rotary Embeddings
+- [x] Bidirectional attention (no causal mask)
+- [x] Gap Representation: `len(x_t) + 1` gaps with learned BOS/EOS boundaries
+- [x] Multi-level corruption: $k \sim \text{Uniform}\{1,\dots,N-1\}$ per training step
+- [ ] Stop Condition: `[NO_INSERT]` token or joint log-prob threshold for variable-length generation
+- [x] Padding: attention mask + `valid_slots` mask for variable-length batching

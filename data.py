@@ -70,7 +70,7 @@ def generate_sequence(n: int, m: int) -> list[int]:
 
 def corrupt_sequence(seq: list[int]) -> tuple[list[int], int, int]:
     """
-    Uniformly delete one token from seq.
+    Uniformly delete ONE token from seq (kept for tests / single-step use).
 
     Returns:
         corrupted   : seq with one token removed
@@ -81,6 +81,41 @@ def corrupt_sequence(seq: list[int]) -> tuple[list[int], int, int]:
     del_token = seq[idx]
     corrupted = seq[:idx] + seq[idx + 1:]
     return corrupted, idx, del_token
+
+
+def corrupt_sequence_multi(seq: list[int], k: int) -> tuple[list[int], int, int]:
+    """
+    Delete k tokens from seq at uniformly random positions (without replacement).
+
+    One of the k deletions is chosen uniformly at random as the training target,
+    so the model is taught to reverse a single insertion step regardless of the
+    overall noise level k.
+
+    Slot computation:
+        In the corrupted sequence the insertion slot for the target token equals
+        its original position minus the number of other deletions that occurred
+        at positions strictly before it.  Since del_indices is sorted, that count
+        is exactly the rank of the target deletion in del_indices.
+
+    Returns:
+        corrupted    : seq with k tokens removed (length N-k)
+        target_slot  : insertion slot in the corrupted sequence
+        target_token : the token that should be inserted at target_slot
+    """
+    N = len(seq)
+    assert 1 <= k < N, f"k={k} must be in [1, N-1] for N={N}"
+
+    del_indices  = sorted(np.random.choice(N, size=k, replace=False).tolist())
+    del_set      = set(del_indices)
+    corrupted    = [seq[i] for i in range(N) if i not in del_set]
+
+    # Pick one deletion as the training target
+    rank         = int(np.random.randint(0, k))
+    target_pos   = del_indices[rank]
+    target_token = seq[target_pos]
+    target_slot  = target_pos - rank   # subtract deletions that came before
+
+    return corrupted, target_slot, target_token
 
 
 class AnBmCnDmDataset(Dataset):
@@ -126,7 +161,11 @@ class AnBmCnDmDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict:
         seq = self._sequences[idx]
-        corrupted, del_idx, del_token = corrupt_sequence(seq)
+        N   = len(seq)
+        # Sample corruption level uniformly: k in {1, ..., N-1}.
+        # This trains the model at every noise level so it can generate from empty.
+        k = int(np.random.randint(1, N))
+        corrupted, del_idx, del_token = corrupt_sequence_multi(seq, k)
 
         L = len(corrupted)  # actual (pre-pad) length
         pad_len = self.max_seq_len - L

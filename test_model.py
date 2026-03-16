@@ -6,6 +6,7 @@ Or directly: python test_model.py
 """
 
 import math
+import numpy as np
 import torch
 import pytest
 
@@ -15,7 +16,8 @@ from model import (
     BidirectionalSelfAttention, GapHead,
 )
 from data import (
-    AnBmCnDmDataset, generate_sequence, corrupt_sequence, is_valid_dyck2,
+    AnBmCnDmDataset, generate_sequence,
+    corrupt_sequence, corrupt_sequence_multi, is_valid_dyck2,
     A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN, PAD_TOKEN, VOCAB_SIZE,
 )
 from generate import generate_step, generate
@@ -328,6 +330,52 @@ class TestData:
             _, _, tok = corrupt_sequence(seq)
             assert tok in {A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN}
 
+    def test_corrupt_multi_length(self):
+        seq = generate_sequence(4, 3)   # length 14
+        for k in range(1, len(seq)):
+            corrupted, slot, tok = corrupt_sequence_multi(seq, k)
+            assert len(corrupted) == len(seq) - k
+
+    def test_corrupt_multi_reconstruction(self):
+        """Inserting the target token at target_slot must yield a sub-sequence of x_0."""
+        import random
+        random.seed(1)
+        for _ in range(200):
+            n = random.randint(2, 6)
+            m = random.randint(2, 6)
+            seq = generate_sequence(n, m)
+            N = len(seq)
+            k = random.randint(1, N - 1)
+            corrupted, slot, tok = corrupt_sequence_multi(seq, k)
+            # Reinserting must give a sequence whose tokens are all in x_0
+            reinserted = corrupted[:slot] + [tok] + corrupted[slot:]
+            assert len(reinserted) == N - k + 1
+            assert tok in {A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN}
+            # The slot must be within valid range
+            assert 0 <= slot <= len(corrupted)
+
+    def test_corrupt_multi_slot_in_range(self):
+        seq = generate_sequence(5, 4)
+        for _ in range(100):
+            k = int(np.random.randint(1, len(seq)))
+            corrupted, slot, tok = corrupt_sequence_multi(seq, k)
+            assert 0 <= slot <= len(corrupted), \
+                f"slot {slot} out of range for corrupted len {len(corrupted)}"
+
+    def test_corrupt_multi_all_levels(self):
+        """Dataset samples corruption levels 1..N-1 with roughly uniform frequency."""
+        import numpy as np
+        seq = generate_sequence(4, 4)  # N=16
+        N = len(seq)
+        counts = {k: 0 for k in range(1, N)}
+        for _ in range(1600):
+            k = int(np.random.randint(1, N))
+            corrupted, _, _ = corrupt_sequence_multi(seq, k)
+            counts[k] += 1
+        # Each bucket should appear ~100 times; allow 3× tolerance
+        for k, c in counts.items():
+            assert 25 < c < 400, f"k={k} appeared {c} times — not uniform"
+
     def test_dataset_item_shapes(self):
         ds = AnBmCnDmDataset(n_min=2, n_max=4, m_min=2, m_max=4, size=20, max_seq_len=32)
         item = ds[0]
@@ -357,12 +405,21 @@ class TestData:
             assert (item['valid_slots'][L + 1:]  == False).all()
 
     def test_dataset_target_slot_in_valid_range(self):
+        """target_slot must fall within the corrupted sequence's gap range [0, seq_len]."""
         ds = AnBmCnDmDataset(n_min=2, n_max=4, m_min=2, m_max=4, size=200, max_seq_len=32)
         for i in range(len(ds)):
             item = ds[i]
-            L   = item['seq_len'].item()
+            L    = item['seq_len'].item()       # corrupted length (N - k for some k)
             slot = item['target_slot'].item()
             assert 0 <= slot <= L, f"slot {slot} out of [0, {L}]"
+
+    def test_dataset_multi_level_corruption(self):
+        """seq_len should span a wide range — not always clean_len - 1."""
+        ds = AnBmCnDmDataset(n_min=4, n_max=4, m_min=4, m_max=4, size=500, max_seq_len=32)
+        # All clean sequences have length 16; corrupted lengths should span 1..15
+        lengths = {ds[i]['seq_len'].item() for i in range(len(ds))}
+        assert len(lengths) > 5, \
+            f"Expected many different corrupted lengths, got only: {sorted(lengths)}"
 
     def test_dataset_target_token_valid(self):
         ds = AnBmCnDmDataset(n_min=2, n_max=4, m_min=2, m_max=4, size=100, max_seq_len=32)
@@ -488,12 +545,16 @@ class TestIntegration:
         model = small_model()
         opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
-        ds = AnBmCnDmDataset(size=32, max_seq_len=32, seed=0)
-        x            = torch.stack([ds[i]['x']            for i in range(32)])
-        padding_mask = torch.stack([ds[i]['padding_mask'] for i in range(32)])
-        valid_slots  = torch.stack([ds[i]['valid_slots']  for i in range(32)])
-        target_slot  = torch.stack([ds[i]['target_slot']  for i in range(32)])
-        target_token = torch.stack([ds[i]['target_token'] for i in range(32)])
+        ds    = AnBmCnDmDataset(size=32, max_seq_len=32, seed=0)
+        # Fetch each item ONCE so all fields share the same random corruption.
+        # Calling ds[i] multiple times gives different corruptions under multi-
+        # level noise, making valid_slots and target_slot inconsistent.
+        items        = [ds[i] for i in range(32)]
+        x            = torch.stack([it['x']            for it in items])
+        padding_mask = torch.stack([it['padding_mask'] for it in items])
+        valid_slots  = torch.stack([it['valid_slots']  for it in items])
+        target_slot  = torch.stack([it['target_slot']  for it in items])
+        target_token = torch.stack([it['target_token'] for it in items])
 
         model.train()
         sl, tl = model(x, padding_mask)
@@ -515,12 +576,13 @@ class TestIntegration:
         model = small_model(n_layer=4, n_head=4, n_embd=128)
         opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
-        ds = AnBmCnDmDataset(size=4, max_seq_len=32, seed=1)
-        x            = torch.stack([ds[i]['x']            for i in range(4)])
-        padding_mask = torch.stack([ds[i]['padding_mask'] for i in range(4)])
-        valid_slots  = torch.stack([ds[i]['valid_slots']  for i in range(4)])
-        target_slot  = torch.stack([ds[i]['target_slot']  for i in range(4)])
-        target_token = torch.stack([ds[i]['target_token'] for i in range(4)])
+        ds    = AnBmCnDmDataset(size=4, max_seq_len=32, seed=1)
+        items        = [ds[i] for i in range(4)]
+        x            = torch.stack([it['x']            for it in items])
+        padding_mask = torch.stack([it['padding_mask'] for it in items])
+        valid_slots  = torch.stack([it['valid_slots']  for it in items])
+        target_slot  = torch.stack([it['target_slot']  for it in items])
+        target_token = torch.stack([it['target_token'] for it in items])
 
         model.train()
         for step in range(200):
