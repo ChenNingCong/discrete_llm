@@ -149,7 +149,8 @@ def generate_batch(
 
         # Single batched forward pass — no padding mask needed (all same length)
         slot_logits, token_logits = model(x)     # (B, L+1), (B, L+1, V)
-        token_logits[:, :, PAD_TOKEN] = float('-inf')
+        token_logits[:, :, PAD_TOKEN]  = float('-inf')
+        token_logits[:, :, STOP_TOKEN] = float('-inf')  # batch gen uses fixed length, not STOP
 
         log_slot  = F.log_softmax(slot_logits,  dim=-1)      # (B, L+1)
         log_token = F.log_softmax(token_logits, dim=-1)      # (B, L+1, V)
