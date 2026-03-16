@@ -440,6 +440,19 @@ class TestData:
             # seq_len should equal the full clean sequence length (16 for n=m=4)
             assert item['seq_len'].item() == 16
 
+    def test_dataset_empty_input_when_fully_corrupted(self):
+        """When k=N (all tokens deleted), input is all-PAD and target_slot == 0."""
+        ds = AnBmCnDmDataset(n_min=4, n_max=4, m_min=4, m_max=4, size=2000, max_seq_len=32)
+        all_items   = [ds[i] for i in range(len(ds))]
+        empty_items = [it for it in all_items
+                       if it['seq_len'].item() == 0 and
+                          it['target_token'].item() != STOP_TOKEN]
+        assert len(empty_items) > 0, "Expected some fully-empty inputs (k=N case)"
+        for item in empty_items:
+            assert item['target_slot'].item() == 0
+            assert (item['x'] == PAD_TOKEN).all()
+            assert item['target_token'].item() in {A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN}
+
     def test_is_valid_dyck2_valid(self):
         for n in range(1, 5):
             for m in range(1, 5):

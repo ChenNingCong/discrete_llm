@@ -20,7 +20,6 @@ def generate_step(
     model: TopoDiffModel,
     x_t: torch.Tensor,
     device: str | torch.device,
-    allow_stop: bool = True,
 ) -> tuple[torch.Tensor, int, int]:
     """
     Insert the globally best (slot, token) pair into x_t.
@@ -40,10 +39,8 @@ def generate_step(
     slot_logits, token_logits = model(x)      # (1, L+1), (1, L+1, V)
 
     # Mask PAD (token 0) — padding artefact, never a valid insertion.
-    # Mask STOP when the sequence is too short to be complete yet.
+    # STOP_TOKEN is intentionally NOT masked — the model may predict it freely.
     token_logits[:, :, PAD_TOKEN] = float('-inf')
-    if not allow_stop:
-        token_logits[:, :, STOP_TOKEN] = float('-inf')
 
     # Joint log-probability over all (slot, token) pairs
     log_slot  = F.log_softmax(slot_logits,  dim=-1)           # (1, L+1)
@@ -70,7 +67,6 @@ def generate(
     max_len: int,
     device: str | torch.device,
     verbose: bool = True,
-    min_len: int = 0,
 ) -> tuple[torch.Tensor, list[list[int]]]:
     """
     Grow a sequence from start_tokens until STOP_TOKEN is predicted or max_len
@@ -91,7 +87,7 @@ def generate(
     history = [x.tolist()]
 
     while len(x) < max_len:
-        x_next, slot, token = generate_step(model, x, device, allow_stop=len(x) >= min_len)
+        x_next, slot, token = generate_step(model, x, device)
         if token == STOP_TOKEN:
             if verbose:
                 print(f"  [STOP] after {len(x)} tokens")

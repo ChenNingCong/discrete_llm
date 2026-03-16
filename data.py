@@ -170,14 +170,23 @@ class AnBmCnDmDataset(Dataset):
     def __getitem__(self, idx: int) -> dict:
         seq = self._sequences[idx]
         N   = len(seq)
-        # Sample corruption level uniformly: k in {0, ..., N-1}.
-        # k=0 means the sequence is already complete → target is STOP_TOKEN.
-        # k>0 means k tokens were deleted → target is the deleted token.
-        k = int(np.random.randint(0, N))
+        # Sample corruption level uniformly: k in {0, ..., N}.
+        # k=0  → sequence is complete, target is STOP_TOKEN.
+        # k=N  → sequence is fully empty, target is a random token at slot 0.
+        # 0<k<N → k tokens deleted, target is one of the deleted tokens.
+        # Including k=N makes T=0 (empty) in-distribution: the gap representation
+        # seen at generation start (gap_mlp(bos_emb, eos_emb)) is identical to
+        # what the model sees for k=N training examples, so no length guard is needed.
+        k = int(np.random.randint(0, N + 1))
         if k == 0:
             corrupted = seq          # no deletion
-            del_idx   = 0            # canonical slot for STOP (slot is irrelevant)
+            del_idx   = 0            # canonical slot for STOP
             del_token = STOP_TOKEN
+        elif k == N:
+            corrupted = []           # fully empty
+            rank      = int(np.random.randint(0, N))
+            del_idx   = 0            # only valid slot for an empty sequence
+            del_token = seq[rank]
         else:
             corrupted, del_idx, del_token = corrupt_sequence_multi(seq, k)
 
