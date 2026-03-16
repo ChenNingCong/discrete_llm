@@ -111,7 +111,13 @@ def corrupt_sequence_multi(seq: list[int], k: int) -> tuple[list[int], int, int]
         target_token : the token that should be inserted at target_slot
     """
     N = len(seq)
-    assert 1 <= k < N, f"k={k} must be in [1, N-1] for N={N}"
+    assert 1 <= k <= N, f"k={k} must be in [1, N] for N={N}"
+
+    if k == N:
+        # All tokens deleted → empty sequence.  Only slot 0 exists; target is
+        # a uniformly random token from the original sequence.
+        rank         = int(np.random.randint(0, N))
+        return [], 0, seq[rank]
 
     del_indices  = sorted(np.random.choice(N, size=k, replace=False).tolist())
     del_set      = set(del_indices)
@@ -182,11 +188,6 @@ class AnBmCnDmDataset(Dataset):
             corrupted = seq          # no deletion
             del_idx   = 0            # canonical slot for STOP
             del_token = STOP_TOKEN
-        elif k == N:
-            corrupted = []           # fully empty
-            rank      = int(np.random.randint(0, N))
-            del_idx   = 0            # only valid slot for an empty sequence
-            del_token = seq[rank]
         else:
             corrupted, del_idx, del_token = corrupt_sequence_multi(seq, k)
 
