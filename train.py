@@ -20,7 +20,7 @@ import wandb
 
 from model import TopoDiffModel, TopoDiffConfig
 from data import get_dataloader, VOCAB_SIZE, AnBmCnDmDataset, is_valid_dyck2, TOKEN_NAMES
-from generate import generate_step
+from generate import generate_step, generate_batch
 
 
 # ---------------------------------------------------------------------------
@@ -172,25 +172,28 @@ def generation_eval(
     shown   = 0
     valid_nm_counts: Counter = Counter()   # (gen_n, gen_m) for valid sequences
 
+    # Group indices by target length so generate_batch can process each group
+    # in a single batched forward pass per insertion step.
+    from collections import defaultdict
+    groups: dict[int, list[int]] = defaultdict(list)
     for i in indices:
-        # Use the original clean sequence stored in the dataset (before any corruption)
-        x_original = val_dataset._sequences[i]        # list[int], length N
+        N = len(val_dataset._sequences[i])
+        groups[N].append(i)
+
+    results: dict[int, list[int]] = {}   # index → generated token list
+    for N, idx_group in groups.items():
+        x_batch = generate_batch(model, n_sequences=len(idx_group),
+                                 target_len=N, device=device)   # (|group|, N)
+        for j, orig_i in enumerate(idx_group):
+            results[orig_i] = x_batch[j].tolist()
+
+    for i in indices:
+        x_original = val_dataset._sequences[i]
         N          = len(x_original)
         tgt_n      = x_original.count(A_TOKEN)
         tgt_m      = x_original.count(B_TOKEN)
 
-        # Grow from empty until STOP is predicted or the safety limit is hit.
-        # T=0 is in-distribution because k=N training examples teach the model
-        # what to insert first from an empty sequence.
-        max_gen = val_dataset.n_max * 2 + val_dataset.m_max * 2 + 4
-        x = torch.tensor([], dtype=torch.long)
-        for _ in range(max_gen):
-            x_next, _, token = generate_step(model, x, device)
-            if token == STOP_TOKEN:
-                break
-            x = x_next
-
-        toks     = x.tolist()
+        toks     = results[i]
         is_valid = is_valid_dyck2(toks)
         gen_n    = toks.count(A_TOKEN)
         gen_m    = toks.count(B_TOKEN)
