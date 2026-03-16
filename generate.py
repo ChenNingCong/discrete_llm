@@ -112,7 +112,8 @@ def generate_batch(
     target_len: int,
     device: str | torch.device,
     start_tokens: list[int] | None = None,
-) -> torch.Tensor:
+    temperature: float = 1.0,
+) -> list[list[int]]:
     """
     Generate n_sequences in parallel using a single batched forward pass per
     insertion step.
@@ -121,12 +122,18 @@ def generate_batch(
     start at the same length, the batch tensor is uniformly shaped throughout
     — no variable-length padding is ever needed.
 
+    With temperature=1.0 (default) each sequence independently samples from
+    the joint (slot, token) distribution, producing diverse outputs even when
+    all sequences start from the same seed.  Set temperature→0 for greedy
+    argmax (all sequences identical).
+
     Args:
         model        : TopoDiffModel (in eval mode)
         n_sequences  : number of sequences to generate in parallel
-        target_len   : desired final length for every sequence
+        target_len   : hard upper bound on sequence length
         device       : torch device
         start_tokens : common seed for all sequences (default: empty)
+        temperature  : sampling temperature (1.0 = sample, ~0 = greedy)
 
     Returns:
         list of n_sequences token lists; each may be shorter than target_len
@@ -160,8 +167,13 @@ def generate_batch(
         log_token = F.log_softmax(token_logits, dim=-1)      # (B, L+1, V)
         joint     = log_slot.unsqueeze(-1) + log_token       # (B, L+1, V)
 
-        V    = token_logits.size(-1)
-        best = joint.view(B, -1).argmax(dim=-1)              # (B,)
+        V         = token_logits.size(-1)
+        flat      = joint.view(B, -1)                        # (B, (L+1)*V)
+        if temperature <= 0:
+            best = flat.argmax(dim=-1)                       # greedy
+        else:
+            probs = F.softmax(flat / temperature, dim=-1)
+            best  = torch.multinomial(probs, num_samples=1).squeeze(1)
         best_slots  = best // V                              # (B,)
         best_tokens = best  % V                              # (B,)
 

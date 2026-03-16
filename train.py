@@ -183,7 +183,8 @@ def generation_eval(
     results: dict[int, list[int]] = {}   # index → generated token list
     for N, idx_group in groups.items():
         x_batch = generate_batch(model, n_sequences=len(idx_group),
-                                 target_len=N, device=device)   # list of |group| token lists
+                                 target_len=N, device=device,
+                                 temperature=1.0)   # sample for diversity
         for j, orig_i in enumerate(idx_group):
             results[orig_i] = x_batch[j]
 

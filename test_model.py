@@ -580,17 +580,24 @@ class TestBatchGeneration:
             for r in results:
                 assert len(r) <= target_len
 
-    def test_all_rows_identical(self):
-        """
-        All batch rows must be identical: same model, same empty start, greedy
-        decoding is deterministic and padding-free, so every row follows the
-        exact same insertion path and STOP decision.
-        """
+    def test_greedy_rows_identical(self):
+        """With temperature=0 (greedy), all rows must be identical."""
         model = small_model()
         model.eval()
-        results = generate_batch(model, n_sequences=4, target_len=8, device='cpu')
+        results = generate_batch(model, n_sequences=4, target_len=8,
+                                 device='cpu', temperature=0)
         for i in range(1, len(results)):
             assert results[i] == results[0], f"Row {i} differs from row 0"
+
+    def test_sampled_rows_differ(self):
+        """With temperature=1.0, rows should generally differ (stochastic)."""
+        torch.manual_seed(0)
+        model = small_model()
+        model.eval()
+        results = generate_batch(model, n_sequences=16, target_len=8,
+                                 device='cpu', temperature=1.0)
+        unique = {tuple(r) for r in results}
+        assert len(unique) > 1, "All sampled sequences identical — no diversity"
 
     def test_start_tokens_respected(self):
         model = small_model()
