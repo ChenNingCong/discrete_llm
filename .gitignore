@@ -32,6 +32,10 @@ wandb/
 .DS_Store
 Thumbs.db
 
+# Logs
+*.log
+*.txt
+
 # Env
 .env
 *.env.*
