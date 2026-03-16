@@ -129,7 +129,8 @@ def generate_batch(
         start_tokens : common seed for all sequences (default: empty)
 
     Returns:
-        x : (n_sequences, target_len) long tensor of generated token ids
+        list of n_sequences token lists; each may be shorter than target_len
+        if STOP_TOKEN was predicted before the limit was reached.
     """
     model.eval()
     init = list(start_tokens) if start_tokens else []
@@ -143,14 +144,17 @@ def generate_batch(
     else:
         x = torch.zeros(n_sequences, 0, dtype=torch.long, device=device)
 
-    B = n_sequences
+    B    = n_sequences
+    done = torch.zeros(B, dtype=torch.bool, device=device)   # sequences that hit STOP
+    # final_x[i] is set when sequence i predicts STOP; others fill in at the end
+    final_x: list[list[int] | None] = [None] * B
+
     for _ in range(n_insert):
         L = x.size(1)
 
         # Single batched forward pass — no padding mask needed (all same length)
         slot_logits, token_logits = model(x)     # (B, L+1), (B, L+1, V)
-        token_logits[:, :, PAD_TOKEN]  = float('-inf')
-        token_logits[:, :, STOP_TOKEN] = float('-inf')  # batch gen uses fixed length, not STOP
+        token_logits[:, :, PAD_TOKEN] = float('-inf')
 
         log_slot  = F.log_softmax(slot_logits,  dim=-1)      # (B, L+1)
         log_token = F.log_softmax(token_logits, dim=-1)      # (B, L+1, V)
@@ -161,11 +165,20 @@ def generate_batch(
         best_slots  = best // V                              # (B,)
         best_tokens = best  % V                              # (B,)
 
+        # Detect STOP predictions: finalise those sequences now
+        stopped = (best_tokens == STOP_TOKEN) & ~done
+        for i in stopped.nonzero(as_tuple=False).squeeze(1).tolist():
+            final_x[i] = x[i].tolist()
+        done |= stopped
+
+        if done.all():
+            break
+
         # Vectorised insertion: build x_new of shape (B, L+1)
         # For new position j in each row i:
-        #   j < slot[i]  → x[i, j]      (unchanged prefix)
-        #   j == slot[i] → best_token[i] (new token)
-        #   j > slot[i]  → x[i, j-1]   (shifted suffix)
+        #   j < slot[i]  → x[i, j]       (unchanged prefix)
+        #   j == slot[i] → best_token[i]  (new token)
+        #   j > slot[i]  → x[i, j-1]    (shifted suffix)
         pos        = torch.arange(L + 1, device=device).unsqueeze(0).expand(B, -1)
         slots      = best_slots.unsqueeze(1)                 # (B, 1)
         after_mask = pos > slots                             # (B, L+1)
@@ -177,9 +190,18 @@ def generate_batch(
             x_new = torch.zeros(B, 1, dtype=torch.long, device=device)
 
         at_slot = (pos == slots)                             # (B, L+1)
-        x = torch.where(at_slot, best_tokens.unsqueeze(1).expand_as(x_new), x_new)
+        x_new   = torch.where(at_slot, best_tokens.unsqueeze(1).expand_as(x_new), x_new)
 
-    return x   # (B, target_len)
+        # Don't update rows that already stopped (their content doesn't matter
+        # since final_x is already recorded, but keep x consistent for the batch)
+        x = x_new
+
+    # Sequences that never predicted STOP get their current state
+    for i in range(B):
+        if final_x[i] is None:
+            final_x[i] = x[i].tolist()
+
+    return final_x   # list of B token lists (variable length)
 
 
 # ---------------------------------------------------------------------------

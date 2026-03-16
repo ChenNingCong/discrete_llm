@@ -183,9 +183,9 @@ def generation_eval(
     results: dict[int, list[int]] = {}   # index → generated token list
     for N, idx_group in groups.items():
         x_batch = generate_batch(model, n_sequences=len(idx_group),
-                                 target_len=N, device=device)   # (|group|, N)
+                                 target_len=N, device=device)   # list of |group| token lists
         for j, orig_i in enumerate(idx_group):
-            results[orig_i] = x_batch[j].tolist()
+            results[orig_i] = x_batch[j]
 
     for i in indices:
         x_original = val_dataset._sequences[i]

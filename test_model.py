@@ -565,56 +565,56 @@ class TestGeneration:
 # ============================================================================
 
 class TestBatchGeneration:
-    def test_output_shape(self):
+    def test_output_count(self):
         model = small_model()
         model.eval()
-        x = generate_batch(model, n_sequences=8, target_len=6, device='cpu')
-        assert x.shape == (8, 6)
+        results = generate_batch(model, n_sequences=8, target_len=6, device='cpu')
+        assert len(results) == 8
 
-    def test_target_len_reached(self):
+    def test_target_len_is_upper_bound(self):
+        """Each sequence must have length <= target_len (STOP may cut it short)."""
         model = small_model()
         model.eval()
         for target_len in [1, 4, 10]:
-            x = generate_batch(model, n_sequences=4, target_len=target_len, device='cpu')
-            assert x.shape[1] == target_len
+            results = generate_batch(model, n_sequences=4, target_len=target_len, device='cpu')
+            for r in results:
+                assert len(r) <= target_len
 
     def test_all_rows_identical(self):
         """
         All batch rows must be identical: same model, same empty start, greedy
         decoding is deterministic and padding-free, so every row follows the
-        exact same insertion path.
+        exact same insertion path and STOP decision.
         """
         model = small_model()
         model.eval()
-        x_batch = generate_batch(model, n_sequences=4, target_len=8, device='cpu')
-        for i in range(1, x_batch.size(0)):
-            assert x_batch[i].tolist() == x_batch[0].tolist(), \
-                f"Row {i} differs from row 0"
+        results = generate_batch(model, n_sequences=4, target_len=8, device='cpu')
+        for i in range(1, len(results)):
+            assert results[i] == results[0], f"Row {i} differs from row 0"
 
-    def test_start_tokens_preserved_at_init(self):
-        """Batch sequences start from the given seed before any insertions."""
+    def test_start_tokens_respected(self):
         model = small_model()
         model.eval()
-        start = [A_TOKEN, B_TOKEN]
-        target_len = 6
-        x = generate_batch(model, n_sequences=4, target_len=target_len,
-                            device='cpu', start_tokens=start)
-        assert x.shape == (4, target_len)
+        results = generate_batch(model, n_sequences=4, target_len=6,
+                                 device='cpu', start_tokens=[A_TOKEN, B_TOKEN])
+        assert len(results) == 4
 
-    def test_no_pad_tokens_in_output(self):
-        """PAD token (id=0) must never appear in generated sequences."""
+    def test_no_pad_or_stop_tokens_in_output(self):
+        """PAD and STOP must never appear in the generated token lists."""
+        from data import STOP_TOKEN
         model = small_model()
         model.eval()
-        x = generate_batch(model, n_sequences=16, target_len=8, device='cpu')
-        assert (x != PAD_TOKEN).all(), "PAD token found in generated sequences"
+        results = generate_batch(model, n_sequences=16, target_len=8, device='cpu')
+        for r in results:
+            assert PAD_TOKEN  not in r, "PAD token found"
+            assert STOP_TOKEN not in r, "STOP token found in output"
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA not available')
     def test_cuda_batch_generation(self):
         model = small_model().cuda()
         model.eval()
-        x = generate_batch(model, n_sequences=8, target_len=6, device='cuda')
-        assert x.is_cuda
-        assert x.shape == (8, 6)
+        results = generate_batch(model, n_sequences=8, target_len=6, device='cuda')
+        assert len(results) == 8
 
 
 # ============================================================================
