@@ -31,7 +31,7 @@ python train.py \
     --lr 3e-4          \
     --num_epochs 50    \
     --sample_every 5   \
-    --n_gen_eval 256   \
+    --n_gen_eval 2048   \
     --n_show 4         \
     --wandb_project topodiff \
     --output_dir checkpoints \
