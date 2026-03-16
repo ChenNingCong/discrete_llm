@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from model import TopoDiffModel, TopoDiffConfig
-from data import TOKEN_NAMES, VOCAB_SIZE, A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN
+from data import TOKEN_NAMES, VOCAB_SIZE, PAD_TOKEN, A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN
 
 
 @torch.no_grad()
@@ -37,6 +37,11 @@ def generate_step(
     model.eval()
     x = x_t.unsqueeze(0).to(device)          # (1, L)
     slot_logits, token_logits = model(x)      # (1, L+1), (1, L+1, V)
+
+    # Mask PAD (token 0) — it is a padding artefact, not a real vocabulary item.
+    # The model sees PAD frequently in training inputs and can learn spurious
+    # associations; hard-masking it here prevents it from ever being inserted.
+    token_logits[:, :, PAD_TOKEN] = float('-inf')
 
     # Joint log-probability over all (slot, token) pairs
     log_slot  = F.log_softmax(slot_logits,  dim=-1)           # (1, L+1)
