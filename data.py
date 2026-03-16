@@ -26,9 +26,17 @@ A_TOKEN    = 1
 B_TOKEN    = 2
 C_TOKEN    = 3
 D_TOKEN    = 4
-VOCAB_SIZE = 5
+STOP_TOKEN = 5
+VOCAB_SIZE = 6
 
-TOKEN_NAMES = {PAD_TOKEN: 'PAD', A_TOKEN: 'a', B_TOKEN: 'b', C_TOKEN: 'c', D_TOKEN: 'd'}
+TOKEN_NAMES = {
+    PAD_TOKEN:  'PAD',
+    A_TOKEN:    'a',
+    B_TOKEN:    'b',
+    C_TOKEN:    'c',
+    D_TOKEN:    'd',
+    STOP_TOKEN: '[STOP]',
+}
 
 
 def is_valid_dyck2(tokens: list[int]) -> bool:
@@ -162,10 +170,16 @@ class AnBmCnDmDataset(Dataset):
     def __getitem__(self, idx: int) -> dict:
         seq = self._sequences[idx]
         N   = len(seq)
-        # Sample corruption level uniformly: k in {1, ..., N-1}.
-        # This trains the model at every noise level so it can generate from empty.
-        k = int(np.random.randint(1, N))
-        corrupted, del_idx, del_token = corrupt_sequence_multi(seq, k)
+        # Sample corruption level uniformly: k in {0, ..., N-1}.
+        # k=0 means the sequence is already complete → target is STOP_TOKEN.
+        # k>0 means k tokens were deleted → target is the deleted token.
+        k = int(np.random.randint(0, N))
+        if k == 0:
+            corrupted = seq          # no deletion
+            del_idx   = 0            # canonical slot for STOP (slot is irrelevant)
+            del_token = STOP_TOKEN
+        else:
+            corrupted, del_idx, del_token = corrupt_sequence_multi(seq, k)
 
         L = len(corrupted)  # actual (pre-pad) length
         pad_len = self.max_seq_len - L

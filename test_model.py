@@ -18,7 +18,7 @@ from model import (
 from data import (
     AnBmCnDmDataset, generate_sequence,
     corrupt_sequence, corrupt_sequence_multi, is_valid_dyck2,
-    A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN, PAD_TOKEN, VOCAB_SIZE,
+    A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN, PAD_TOKEN, STOP_TOKEN, VOCAB_SIZE,
 )
 from generate import generate_step, generate
 
@@ -423,10 +423,22 @@ class TestData:
 
     def test_dataset_target_token_valid(self):
         ds = AnBmCnDmDataset(n_min=2, n_max=4, m_min=2, m_max=4, size=100, max_seq_len=32)
-        valid_tokens = {A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN}
+        valid_tokens = {A_TOKEN, B_TOKEN, C_TOKEN, D_TOKEN, STOP_TOKEN}
         for i in range(len(ds)):
             item = ds[i]
             assert item['target_token'].item() in valid_tokens
+
+    def test_dataset_stop_token_when_clean(self):
+        """When k=0 (no corruption), target_token must be STOP_TOKEN at slot 0."""
+        ds = AnBmCnDmDataset(n_min=4, n_max=4, m_min=4, m_max=4, size=2000, max_seq_len=32)
+        # Call ds[i] once per index to avoid getting a different random k each time.
+        all_items  = [ds[i] for i in range(len(ds))]
+        stop_items = [it for it in all_items if it['target_token'].item() == STOP_TOKEN]
+        assert len(stop_items) > 0, "Expected some STOP_TOKEN targets (k=0 case)"
+        for item in stop_items:
+            assert item['target_slot'].item() == 0
+            # seq_len should equal the full clean sequence length (16 for n=m=4)
+            assert item['seq_len'].item() == 16
 
     def test_is_valid_dyck2_valid(self):
         for n in range(1, 5):
@@ -512,17 +524,17 @@ class TestGeneration:
         assert x_next[slot + 1:].tolist() == x[slot:].tolist()
 
     def test_generate_reaches_target_length(self):
+        """generate stops at max_len or earlier (on STOP token)."""
         model = small_model()
         model.eval()
         start = [A_TOKEN, D_TOKEN]
-        x, history = generate(model, start, target_len=6, device='cpu', verbose=False)
-        assert len(x) == 6
-        assert len(history) == 5   # start + 4 insertions
+        x, history = generate(model, start, max_len=6, device='cpu', verbose=False)
+        assert len(x) <= 6
 
     def test_generate_history_grows_by_one(self):
         model = small_model()
         model.eval()
-        x, history = generate(model, [A_TOKEN], target_len=5, device='cpu', verbose=False)
+        x, history = generate(model, [A_TOKEN], max_len=5, device='cpu', verbose=False)
         for i in range(1, len(history)):
             assert len(history[i]) == len(history[i - 1]) + 1
 
